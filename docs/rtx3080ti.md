@@ -12,11 +12,17 @@ log's 5-second frame time lines.
 | `VICTORY_CARD_AWAKE=0` (the fork turns it on) | its keep-awake compute loop held the 3080 Ti at ~97 % busy even on a black loading screen; off: 1 % there, and the cutscene went from ~3 fps to ~13-17 |
 | A page file of 40 GB (32 GB RAM) | commit had 1 GB left before; the layer's pressure mode throttled streaming from the first frames |
 | XMA decoder at `THREAD_PRIORITY_HIGHEST` (`eb5e0e9`) | with every processor busy the decoder came late and sound broke up |
-| `--fps 15` with FSR 3 frame generation 2x | 15 native frames paced evenly (p95 70-78 ms instead of 79-89), 27-31 shown |
+| FSR 3 frame generation 2x at the title's own 30 | about 13-17 native frames, 25-33 shown |
+
+## Not to do
+
+`--fps` below 30: it sets the title's clock too (`VICTORY_FRAME_INTERVAL_US`), and
+at 15 the game itself ran at half speed, although frames were evener.
 
 ## Measured and not worth it here
 
-Within noise (base 62-74 ms a frame between runs): `VICTORY_VIEW_THREADS=8`,
+Within noise (base 62-74 ms a frame between runs), or worse in play: `VICTORY_PASSES_HOT=0`
+(walking: 63.6 ms median, p95 75.1, against 62.2 and 71.7), `VICTORY_HELPER_PRIORITY=0` (66.4, p95 82.1), `VICTORY_VIEW_THREADS=8`,
 `VICTORY_FAST_CORES=3`, `VICTORY_THIN_THREADS=6`, `VICTORY_D3D12_BACKGROUND=0`,
 `VICTORY_SOFT_VIEWS=1` (the GPU side made 15,447 of the lazy views real
 anyway), and renderer port 2 from avatarmanz/VIctory-7900XTX
