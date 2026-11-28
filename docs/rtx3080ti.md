@@ -1,0 +1,34 @@
+# Tuning notes: i5-13400F + RTX 3080 Ti 12 GB + 32 GB RAM
+
+Base: [trustno1-coder/VIctory-NVIDIA](https://github.com/trustno1-coder/VIctory-NVIDIA)
+`63b902f`, built with `-C target-cpu=native`, fat LTO, one codegen unit.
+Measured in the opening cutscene (Series S profile, DLSS Quality), from the
+log's 5-second frame time lines.
+
+## What helped
+
+| Change | Result |
+|---|---|
+| `VICTORY_CARD_AWAKE=0` (the fork turns it on) | its keep-awake compute loop held the 3080 Ti at ~97 % busy even on a black loading screen; off: 1 % there, and the cutscene went from ~3 fps to ~13-17 |
+| A page file of 40 GB (32 GB RAM) | commit had 1 GB left before; the layer's pressure mode throttled streaming from the first frames |
+| XMA decoder at `THREAD_PRIORITY_HIGHEST` (`eb5e0e9`) | with every processor busy the decoder came late and sound broke up |
+| `--fps 15` with FSR 3 frame generation 2x | 15 native frames paced evenly (p95 70-78 ms instead of 79-89), 27-31 shown |
+
+## Measured and not worth it here
+
+Within noise (base 62-74 ms a frame between runs): `VICTORY_VIEW_THREADS=8`,
+`VICTORY_FAST_CORES=3`, `VICTORY_THIN_THREADS=6`, `VICTORY_D3D12_BACKGROUND=0`,
+`VICTORY_SOFT_VIEWS=1` (the GPU side made 15,447 of the lazy views real
+anyway), and renderer port 2 from avatarmanz/VIctory-7900XTX
+(`VICTORY_PORT_DESCRIPTORS=1`, branch `nvidia-ports`): 62.7 ms against 63.0.
+
+## Where the frame goes (timeline, 3 frames)
+
+The submitting thread is the wall (~60 ms a frame); the card is 40-60 % busy
+and idle ~30 ms a frame behind it. On the title's threads, per 3 frames:
+578 ms in guard faults (3,402 of them) and 357 ms in `XMemMapPhysicalPages`
+(812 calls). The CPU (6 P + 4 E cores, 16 threads) is near 100 %.
+
+## Launchers
+
+`scripts/rtx3080ti/*.cmd`, to be put beside `victory.exe` and the title.
