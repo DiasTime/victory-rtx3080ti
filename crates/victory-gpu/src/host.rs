@@ -5220,6 +5220,12 @@ impl Host {
         for (shadow, lo, hi, _) in &pieces {
             traffic::moved(traffic::FETCHED, shadow.span(), std::iter::once((*lo, *hi)));
         }
+        if crate::shadow::gpu_only_mode() > 0 && !pieces.is_empty() {
+            for run in pieces.chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                let ranges: Vec<(usize, usize)> = run.iter().map(|(_, lo, hi, _)| (*lo, *hi)).collect();
+                run[0].0.gpu_only_note_fetched(&ranges);
+            }
+        }
         // The sends these flights ran behind, all a fetch on the copy queue
         // is known to have run behind.
         let behind = plans.iter().map(|p| p.0.sent_as).max().unwrap_or(0);
@@ -5594,6 +5600,16 @@ impl Host {
                 CARD_STATS[4].fetch_add(total, Ordering::Relaxed);
                 CARD_STATS[5].fetch_add(1, Ordering::Relaxed);
                 CARD_STATS[6].fetch_add(waiting.elapsed().as_micros() as u64, Ordering::Relaxed);
+            }
+            if crate::shadow::gpu_only_mode() > 0 {
+                let written_ranges: Vec<_> = pieces
+                    .iter()
+                    .map(|&(i, lo, hi, _)| (plan.ranges[i].shadow.clone(), lo, hi))
+                    .collect();
+                for run in written_ranges.chunk_by(|a, b| std::sync::Arc::ptr_eq(&a.0, &b.0)) {
+                    let ranges: Vec<(usize, usize)> = run.iter().map(|(_, lo, hi)| (*lo, *hi)).collect();
+                    run[0].0.gpu_only_note_fetched(&ranges);
+                }
             }
             if wide_merge() && pieces.len() >= 8 {
                 // The pieces are apart from one another (each its own bytes
@@ -8112,6 +8128,7 @@ impl HostList {
         let (mut us, mut bytes) = (std::time::Duration::ZERO, 0u64);
         #[cfg(feature = "diagnostics")]
         let (mut copies, mut refreshes, mut refreshed) = (0u64, 0u64, 0u64);
+        let (gpu_lo, gpu_hi) = crate::shadow::gpu_only_bounds();
         for (i, step) in self.deferred().copies.iter().enumerate() {
             if matches!(step, Step::Copy(..) | Step::Fill(..)) && taken(i) {
                 continue;
@@ -8125,6 +8142,13 @@ impl HostList {
                     }
                     batch.fill();
                     batch.title_written();
+                    if gpu_hi != 0
+                        && len > 0
+                        && (src as u64) < gpu_hi
+                        && (src as u64).saturating_add(len as u64) > gpu_lo
+                    {
+                        batch.cpu_reads.push((src, len));
+                    }
                     // Into a heap's records: the rounds asked for earlier
                     // did not see it (`crate::heap_marks`).
                     if crate::heap_marks::on() && crate::descriptor::in_shader_heap(dst, len) {
@@ -8147,6 +8171,13 @@ impl HostList {
                         copies += 1;
                     }
                     crate::port::filled(src, len);
+                    if gpu_hi != 0
+                        && len > 0
+                        && (src as u64) < gpu_hi
+                        && (src as u64).saturating_add(len as u64) > gpu_lo
+                    {
+                        batch.cpu_reads.push((src, len));
+                    }
                     if wide_fills() {
                         batch.fills.push((dst, src, len));
                         bytes += len as u64;
@@ -8223,6 +8254,14 @@ impl HostList {
                     continue;
                 }
                 Step::Texture(staging) => {
+                    let (at, len) = staging.memory();
+                    if gpu_hi != 0
+                        && len > 0
+                        && (at as u64) < gpu_hi
+                        && (at as u64).saturating_add(len as u64) > gpu_lo
+                    {
+                        batch.cpu_reads.push((at, len));
+                    }
                     if batch.texture_due(staging) {
                         batch.due.push(staging.clone());
                         if !wide_textures() {
@@ -8231,7 +8270,14 @@ impl HostList {
                     }
                     continue;
                 }
-                Step::Plane((_, len), fill) => {
+                Step::Plane((at, len), fill) => {
+                    if gpu_hi != 0
+                        && *len > 0
+                        && (*at as u64) < gpu_hi
+                        && (*at as u64).saturating_add(*len as u64) > gpu_lo
+                    {
+                        batch.cpu_reads.push((*at, *len));
+                    }
                     let started = std::time::Instant::now();
                     fill();
                     PREPARING[2].fetch_add(started.elapsed().as_micros() as u64, Ordering::Relaxed);
@@ -8241,6 +8287,10 @@ impl HostList {
             };
             us += started.elapsed();
             bytes += copied as u64;
+        }
+        if !batch.cpu_reads.is_empty() {
+            crate::shadow::note_cpu_reads(&batch.cpu_reads);
+            batch.cpu_reads.clear();
         }
         PREPARING[0].fetch_add(us.as_micros() as u64, Ordering::Relaxed);
         PREPARING[1].fetch_add(bytes, Ordering::Relaxed);
@@ -8533,6 +8583,8 @@ struct Batch {
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
     /// Fills not done yet (destination, source, bytes): [`wide_fills`].
     fills: Vec<(usize, usize, usize)>,
+    /// Batched `(src, len)` CPU reads within `GPU_ONLY_BOUNDS` flushed once per list.
+    cpu_reads: Vec<(usize, usize)>,
     /// Copies (by address) brought up to date ahead of the steps, and the
     /// range (from, to) ([`Batch::refresh_ahead`]).
     ahead: ByCopy<(usize, usize)>,
@@ -9803,6 +9855,7 @@ impl Meter {
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
+        crate::shadow::gpu_only_log(frames);
         #[cfg(feature = "diagnostics")]
         split_line(frames);
         {
