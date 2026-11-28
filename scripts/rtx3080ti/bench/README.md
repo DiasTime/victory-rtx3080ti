@@ -35,3 +35,16 @@ contact sheets, `frametimes.png` chart, `run.log`).
 `py -3 -I`). `C:\GTA VI v1.0.2.1\bcdump\` holds 4,352 real BCPack chunks with
 their outputs for `cargo test --release -p victory-formats bcpack_real_bench
 -- --ignored --nocapture` (set `VICTORY_BCPACK_CASES` to that folder).
+
+`seq.ps1` runs a series of background walks, one line each in an output file:
+
+```powershell
+powershell -File seq.ps1 out.txt "a1|C:\...\ports\victory.exe|-" "b1|C:\...\try\victory.exe|VICTORY_X=1;VICTORY_Y=2" ...
+```
+
+(`label|exe|switches`, switches `;`-separated, `-` for none; alternate them.)
+
+`prof.py` reads a `VICTORY_PROFILE=<from s>,<to s>,<ms>,<file>` profile of a
+diagnostics build (`--features diagnostics`) and prints one thread's time by
+function, with the PDB's symbols: `py -3 -I prof.py <file> <the diagnostics
+victory.exe> victory-submit 40`.

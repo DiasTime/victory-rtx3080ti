@@ -42,8 +42,107 @@ and 13.
   a frame), which the port does not hook.
 - Its launcher's switch values (SUBMIT_FRAMES=2, SUBMIT_DEPTH=128,
   WIDE_SPIN=250, WIDE_THREADS=3, JOIN_PARTS=12, JOIN_LISTS=96,
-  LATE_WAIT_LISTS=512, LEVELS_ON_DEMAND=1, RIPE_BLOCKS=4, MEMORY_MAP=0): not
-  measured cleanly yet.
+  LATE_WAIT_LISTS=512, LEVELS_ON_DEMAND=1, RIPE_BLOCKS=4, MEMORY_MAP=0), all
+  ten on top of ours, background walk, two pairs (2026-11-28): medians 60.9 /
+  60.8 ms against 64.9 / 57.3, p95 74.1 / 70.7 against 77.0 / 66.3, frames
+  over 100 ms 6 + 5 against 5 + 1. Noise; not kept, not bisected.
+- runkis-nvidia (runkmaskin, the same VIctory-NVIDIA lineage) ported its old
+  base's CPU work; cherry-picked cleanly here on branch `try-runk` with
+  MatyEjsr's `VICTORY_HEAP_ROUND` and `VICTORY_JOIN_BARRIERS` (Belobug's; one
+  conflict, `HostList`'s allocator): AVX2 `changed_runs`, the list threads'
+  FxHash/`WordKey` maps and batched retirement, the submitting thread's
+  register of card copies, and the switches `VICTORY_TABLE_CACHE`,
+  `VICTORY_HEAP_ROUNDS_EARLY`, `VICTORY_COPY_VECTOR`, `VICTORY_FETCH_PARTS`
+  (16 unit tests pass). MatyEjsr's `ebe83fca` (make_listed twins, slot sets,
+  atomic wide barrier) conflicts in all four files with those and was left.
+  Background walks, 2026-11-29:
+
+  | Build / switches | Medians (ms) | p95 | Worst | Over 100 ms |
+  |---|---|---|---|---|
+  | main (`18005de`) | 55.1, 57.6 | 65.0, 65.8 | 104.6, 94.2 | 2, 0 |
+  | `try-runk`, no switch | 56.4, 59.4, 59.7 | 66.1, 68.5, 69.0 | 86.2, 106.7, 500.8 | 0, 2, 2 |
+  | `try-runk` + TABLE_CACHE, HEAP_ROUNDS_EARLY, COPY_VECTOR, FETCH_PARTS=4, JOIN_BARRIERS, HEAP_ROUND=64 | 57.1, 55.6 | 65.7, 64.6 | 96.7, 115.6 | 0, 3 |
+
+  No gain over main; not merged. The log says why most switches have nothing
+  to do here: the heaps' rounds are already asked at the title's submit
+  (`HEAP_SYNC_AT_SUBMIT`; the submitting thread waited 0.01 ms a frame for
+  them), the relay fetched nothing in parts (0 fetches), and joined barriers
+  were 4-12 calls a frame (331 asked, 172 made at most).
+- A refresh's runs of 1 MiB and more go to the kept threads in 256 KiB
+  parts (`Shadow::take_all`); branch `try-take` makes the threshold a switch
+  (`VICTORY_TAKE_WIDE_KB`). 4096 against the default 1024, one build, two
+  pairs: medians 53.7 / 57.2 ms against 56.2 / 57.8, p95 64.6 / 65.2 against
+  65.1 / 66.2. Within noise; not merged.
+
+## Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`)
+
+The title's 185 MB 32-bit graphics heap opened in place: no host copy, no
+send, no compare (8,161 constant fills a frame read out of it on the CPU).
+The CPU's side shrinks as promised: preparing ~37 ms a frame instead of
+~48, copies 25 MB in ~15 ms instead of 42 MB in ~23, copies in the card's
+memory 7.4 ms instead of 11.6. But the card, which now reads and writes that
+heap in the PC's memory over the bus, goes from ~62 % busy to ~95 %, and the
+frame is the card's. Two pairs: medians 62.5 / 60.7 ms against 57.5 / 58.9,
+p95 69.4 / 66.3 against 65.8 / 67.6, over 100 ms 7 + 7 against 8 + 4. Worse;
+off. (Resizable BAR is on here, BAR1 16 GiB, PCIe 4.0 x16.)
+
+## Card memory the CPU maps (resizable BAR)
+
+`VICTORY_WC_BAR=1` puts the copies of write-combined title buffers in card
+memory the CPU maps (`D3D12_HEAP_TYPE_GPU_UPLOAD`): no CPU's side, nothing
+sent up, no hashes or compare. `VICTORY_WINDOWS_BAR_MB` does the same for
+windows outside buffers. Background walks, ports\ build (`18005de`):
+
+| Switches | Medians (ms) | p95 | Picture |
+|---|---|---|---|
+| none | 57.3, 58.4 | 65.8, 66.9 | right |
+| WC_BAR=1 + WINDOWS_BAR_MB=1024 | 48.6, 49.6 | 59.1, 58.9 | broken |
+| WINDOWS_BAR_MB=1024 | 56.9 | 65.7 | right |
+| WC_BAR=1 | 50.2 | 60.2 | broken |
+
+The gain is `WC_BAR`'s (preparing ~35 ms a frame instead of ~48), and so is
+the damage: light that flickers, blown out or black, in blocks, skin and
+cloth dark. A refresh of such a copy wrote whole pages of title memory over
+the mapping, and with it over what shaders had written there and the title
+never touched (with `VICTORY_WC_NO_BACK`, on in `victory play`, that never
+comes back to title memory).
+
+And the gain was the damage's: the title drew less (2,850-3,170 draws a
+frame against 4,200-5,270, from 42 MB of copies a frame down to 25-33), as
+if what its GPU culling wrote there was lost. Branch `try-wcbar` keeps the
+title's bytes of such a copy in the PC's memory (a mirror) and writes into
+the mapping only the dwords the title changed since (`VICTORY_WC_BAR_EXACT`,
+on with `WC_BAR`): ~3 MB compared and ~0.1 MB in ~7,000 runs written a
+frame. The picture is right then, and so is the speed: two pairs, medians
+57.2 / 53.3 ms against 55.1 / 55.3 (same build without `WC_BAR`). No gain;
+not merged.
+
+## Upstream VIctory-NVIDIA of 2026-11-28 (`923e38c`)
+
+264 commits past this base, many of them on the submitting thread (a
+lock-free `nothing_new`, AVX2 page compares in refreshes, `send::take` on
+several threads, the submitting thread on a core of its own, cheaper heap
+passes). Branch `try-upstream`: it with this base's own commits on top (the
+fault unlock is upstream's already; the bitfield patch, off and slower, left
+out). Its shader translator differs, so it got a cache of its own
+(`VICTORY_CACHE_DIR`) and a `preload` (19 min of pipelines, 8,192 of 8,210)
+before it was measured; its first unwarmed run crashed once in the opening
+streaming (the title's own crash report, "Unsignaled CrossQueueBarrier"),
+the next did not. Warmed, two pairs against this base:
+
+| Build | Medians (ms) | p95 | Worst | Over 100 ms |
+|---|---|---|---|---|
+| `try-upstream` | 62.4, 62.1 | 73.6, 75.3 | 115.2, 121.9 | 22, 30 |
+| this base | 55.8, 56.0 | 64.6, 64.2 | 87.3, 96.6 | 0, 0 |
+
+Worse here by ~6 ms and with stutters; not taken. (Its submitting thread:
+53 ms of preparing a frame, 10,094 refreshes in 40 flushes; this base's about
+48 and 8,300.)
+
+Whiplash: no public repository of that name; the one related snapshot,
+Ancient-Souzou/Whiplash-Contribution (an AMD fork of the AvatarManz line),
+runs `PORT_CONSTANTS`/`PORT_CBV`/`PORT_GUARD` (measured above, or absent
+here) and the switches `victory play` sets already.
 - trustno1-coder/VIctory-NVIDIA since our base: mouse and keyboard controls,
   MFG Unlocker loading (a third-party DLL for DLSS frame generation on RTX 30;
   not tried).
@@ -68,6 +167,28 @@ The submitting thread is the wall (~60 ms a frame); the card is 40-60 % busy
 and idle ~30 ms a frame behind it. On the title's threads, per 3 frames:
 578 ms in guard faults (3,402 of them) and 357 ms in `XMemMapPhysicalPages`
 (812 calls). The CPU (6 P + 4 E cores, 16 threads) is near 100 %.
+
+The submitting thread's own spans (8 frames of a walk, ~68 ms a frame;
+`tools/bench/sub.py`): refreshes of copies ~21 ms a frame, ~10 ms of it
+waiting for the kept threads (`WaitOnAddress` under "work spread over
+threads": ~45 waits a frame of ~0.13 ms in single copies' refreshes, the
+rest in the batched ones); the lists' steps ~16 ms (10 ms its own); copies
+in the card's memory ~10 ms; the submission lock ~4 ms; `GetWriteWatch`
+~2.5 ms; `ExecuteCommandLists` ~2 ms.
+
+A sampling profile of the same walk (diagnostics build, `VICTORY_PROFILE`
+every 3 ms for 45 s, 8,681 samples of `victory-submit`; symbols with
+`tools/bench/prof.py`), share of the thread's samples:
+
+| Where | Share |
+|---|---|
+| work spread over the kept threads (`wide`, `wide_each`) | 29.7 % (9.3 % waiting for them in `ntdll`) |
+| the NVIDIA driver under `Host::submit` (`ExecuteCommandLists`), with `win32u` and `D3D12Core` | ~12 % |
+| `watch::writes` (`GetWriteWatch`, asked once and ahead) | 9.9 % |
+| `Host::take_steps` | 8.3 % |
+| `Shadow::nothing_new` | 5.3 % |
+| texture refreshes (`Staging::refresh`) | 4.7 % |
+| the diagnostics build's counting allocator (not in release) | ~4 % |
 
 ## Launchers
 
