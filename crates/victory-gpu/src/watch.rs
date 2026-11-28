@@ -1070,7 +1070,7 @@ static OPENED: Mutex<Vec<Opened>> = Mutex::new(Vec::new());
 static TO_SETTLE: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
 
 /// Whether a write fault opens a guarded block without the guards' lock
-/// (`VICTORY_FAULT_UNLOCKED=1`; off unless asked for, or flipped while the
+/// (`VICTORY_FAULT_UNLOCKED`, on by default; `0` turns it off, or it is flipped while the
 /// title runs by `VICTORY_AB`).
 ///
 /// Under the lock the title's threads waited for it more than they did
@@ -1090,7 +1090,11 @@ fn unlocked() -> bool {
     if UNLOCKED_IN_TEST.get() {
         return true;
     }
-    crate::asked_for!("VICTORY_FAULT_UNLOCKED")
+    // On by default (`VICTORY_FAULT_UNLOCKED=0`: the locked way, as before).
+    // i5-13400F + RTX 3080 Ti, opening cutscene into the first playable
+    // part, two pairs of 75 s runs: median frame 64.2 -> 62.3 and
+    // 68.0 -> 66.6 ms, p95 82.6 -> 77.6 and 85.2 -> 79.4 ms; picture the same.
+    crate::toggled!("VICTORY_FAULT_UNLOCKED")
 }
 
 #[cfg(test)]
