@@ -1823,6 +1823,16 @@ pub(crate) fn wide_each(n: usize, work: impl Fn(usize) + Send + Sync + 'static) 
 /// About this many bytes to a piece of work for [`wide`].
 const WIDE_JOB: usize = 1 << 20;
 
+/// From how many bytes a refresh's runs ([`Shadow::take_all`]) are cut into
+/// parts for the kept threads (`VICTORY_TAKE_WIDE_KB`, 1024): below it the
+/// submitting thread copies them itself, without waking anyone.
+fn take_wide_from() -> usize {
+    static FROM: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    *FROM.get_or_init(|| {
+        std::env::var("VICTORY_TAKE_WIDE_KB").ok().and_then(|v| v.trim().parse::<usize>().ok()).map_or(1 << 20, |kb| kb.max(64) << 10)
+    })
+}
+
 /// With [`wide_back`]: the snapshots noted while a submission is prepared
 /// (from, to, bytes), taken by [`take_snapshots`].
 static SNAPS: Mutex<Vec<(usize, usize, usize)>> = Mutex::new(Vec::new());
@@ -4375,10 +4385,9 @@ impl Shadow {
     /// they are long: the big heap's copy has some 4 MB of them in each of
     /// 14 refreshes a frame, on one thread while the others had nothing.
     fn take_all(&self, runs: Vec<(usize, usize, bool)>) -> usize {
-        const LONG: usize = 1 << 20;
         const PART: usize = 256 << 10;
         let bytes = runs.iter().map(|r| r.1 - r.0).sum();
-        if bytes < LONG || !crate::watch::light() {
+        if bytes < take_wide_from() || !crate::watch::light() {
             for (from, to, known) in runs {
                 self.take(from, to, known);
             }
