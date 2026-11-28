@@ -375,6 +375,59 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
     if !pools() {
         return;
     }
+    // Their submissions have run: nothing waits for what follows, and the
+    // thread that settles submissions (the submitting one, mostly) goes on.
+    if recycle_aside() {
+        match recycler().lock().unwrap_or_else(|e| e.into_inner()).send(Recycled(lists, ran.to_vec())) {
+            Ok(()) => return,
+            // (The thread is gone: here, as before.)
+            Err(std::sync::mpsc::SendError(Recycled(lists, ran))) => return recycle_now(lists, &ran),
+        }
+    }
+    recycle_now(lists, ran);
+}
+
+/// Whether [`recycle`]'s work is done by a thread of its own
+/// (`VICTORY_RECYCLE_ASIDE`, on by default; `0`: on the caller's thread, as
+/// before). On the submitting thread it was 15 ms of 542 in a timeline of
+/// the opening cutscene (i5-13400F, RTX 3080 Ti; resets of 101 lists, up to
+/// 11 ms in one frame), on the frame's chain: the lists' allocators reset,
+/// what their commands held let go.
+#[cfg(windows)]
+fn recycle_aside() -> bool {
+    crate::toggled!("VICTORY_RECYCLE_ASIDE")
+}
+
+/// Lists whose submissions have run, and which of them ran, on their way to
+/// [`recycle_now`] on the thread of [`recycler`].
+#[cfg(windows)]
+struct Recycled(Vec<Detached>, Vec<usize>);
+
+// SAFETY: as for [`Idle`]: D3D12 objects are free-threaded, and lists whose
+// submissions have run are touched by nobody but the one that has them; the
+// rest is plain data and `Arc`s.
+#[cfg(windows)]
+unsafe impl Send for Recycled {}
+
+/// The thread behind [`recycle_aside`], started on first use.
+#[cfg(windows)]
+fn recycler() -> &'static std::sync::Mutex<std::sync::mpsc::Sender<Recycled>> {
+    static SENDER: std::sync::OnceLock<std::sync::Mutex<std::sync::mpsc::Sender<Recycled>>> = std::sync::OnceLock::new();
+    SENDER.get_or_init(|| {
+        let (send, receive) = std::sync::mpsc::channel::<Recycled>();
+        let _ = std::thread::Builder::new().name("victory-recycle".into()).spawn(move || {
+            for Recycled(lists, ran) in receive {
+                let _recycling = crate::timeline::span("lists recycled aside");
+                recycle_now(lists, &ran);
+            }
+        });
+        std::sync::Mutex::new(send)
+    })
+}
+
+/// [`recycle`], here and now.
+#[cfg(windows)]
+fn recycle_now(lists: Vec<Detached>, ran: &[usize]) {
     for (i, Detached { host, _uploads, _state }) in lists.into_iter().enumerate() {
         // The descriptor slots and the upload memory its commands named.
         drop(_state);
