@@ -184,6 +184,110 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
     }
 }
 
+/// Whether `insertq` and `extrq` with immediate fields are replaced the first time they fault
+/// by a jump to the same operation in plain x86-64 code (`VICTORY_PATCH_BITFIELDS=1`; off
+/// unless asked for). An Intel processor has neither; the title's busiest one (an `insertq` of
+/// 16 bits at bit 16) raised 350 to 1,150 exceptions a second in the opening cutscene of an
+/// i5-13400F, each a trip into Windows and through every vectored handler.
+///
+/// Off because it measured worse in play, not better: walking in the prison (i5-13400F,
+/// RTX 3080 Ti) 64.8 and 63.2 ms a frame at the median with it, 58.9, 59.7 and 60.2 without,
+/// the picture the same. Perhaps the instruction lies in a loop that waits for another thread,
+/// for which the exception's trip was a pause; not looked into.
+fn patches_bitfields() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_BITFIELDS").is_some_and(|v| v == "1"))
+}
+
+/// `movq r64, xmm` (`load`) or `movq xmm, r64` with the general register `gpr` (0 to 7).
+fn movq(load: bool, xmm: u8, gpr: u8) -> [u8; 5] {
+    let rex = 0x48 | if xmm & 8 != 0 { 0x04 } else { 0 };
+    [0x66, rex, 0x0f, if load { 0x7e } else { 0x6e }, 0xc0 | (xmm & 7) << 3 | (gpr & 7)]
+}
+
+/// Code at `stub` that does what the `insertq`/`extrq` with immediate fields at `at`, `len`
+/// bytes long, does, and jumps back behind it: the low quadword of the destination as
+/// [`decode::insertq`]/[`decode::extrq`] make it, the high one zeroed (as the emulation does),
+/// every general register and the flags as they were. `None` for the forms with the fields in a
+/// register.
+fn bitfield_stub(what: ConsoleOnly, at: usize, len: usize, stub: usize) -> Option<Vec<u8>> {
+    // pushfq; push rax; push rcx; push rdx
+    let mut code = vec![0x9c, 0x50, 0x51, 0x52];
+    match what {
+        ConsoleOnly::Insertq { dst, src, reg: false, len: bits, idx } => {
+            let ones = decode::insertq(0, u64::MAX, bits, idx);
+            code.extend(movq(true, dst, 0)); // movq rax, xmm(dst)
+            code.extend(movq(true, src, 1)); // movq rcx, xmm(src)
+            if idx & 63 != 0 {
+                code.extend([0x48, 0xc1, 0xe1, idx & 63]); // shl rcx, idx
+            }
+            code.extend([0x48, 0xba]); // mov rdx, mask
+            code.extend(ones.to_le_bytes());
+            code.extend([0x48, 0x21, 0xd1]); // and rcx, rdx
+            code.extend([0x48, 0xf7, 0xd2]); // not rdx
+            code.extend([0x48, 0x21, 0xd0]); // and rax, rdx
+            code.extend([0x48, 0x09, 0xc8]); // or rax, rcx
+            code.extend(movq(false, dst, 0)); // movq xmm(dst), rax
+        }
+        ConsoleOnly::Extrq { dst, src: None, len: bits, idx } => {
+            let ones = decode::extrq(u64::MAX, bits, 0);
+            code.extend(movq(true, dst, 0)); // movq rax, xmm(dst)
+            if idx & 63 != 0 {
+                code.extend([0x48, 0xc1, 0xe8, idx & 63]); // shr rax, idx
+            }
+            code.extend([0x48, 0xba]); // mov rdx, mask
+            code.extend(ones.to_le_bytes());
+            code.extend([0x48, 0x21, 0xd0]); // and rax, rdx
+            code.extend(movq(false, dst, 0)); // movq xmm(dst), rax
+        }
+        _ => return None,
+    }
+    // pop rdx; pop rcx; pop rax; popfq
+    code.extend([0x5a, 0x59, 0x58, 0x9d]);
+    let end = stub + code.len();
+    code.extend(jump(end, at + len)?);
+    Some(code)
+}
+
+/// Replaces the `insertq`/`extrq` at `at` (its `code`, `len` bytes) by a jump to
+/// [`bitfield_stub`]: whether it did.
+///
+/// # Safety
+/// `at` is in the title's code, which stays mapped, and holds that instruction.
+unsafe fn patch_bitfield(what: ConsoleOnly, at: usize, code: &[u8], len: usize) -> bool {
+    if !(5..=8).contains(&len) || code.len() < len {
+        return false;
+    }
+    let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
+    if stubs.is_none() {
+        *stubs = near(at).map(|place| (place, 0));
+    }
+    let Some((place, used)) = stubs.as_mut() else {
+        return false;
+    };
+    let stub = *place + *used;
+    let (Some(body), Some(jmp)) = (bitfield_stub(what, at, len, stub), jump(at, stub)) else {
+        return false;
+    };
+    if *used + body.len() > STUBS_LEN {
+        return false;
+    }
+    let mut new = [0x90u8; 8];
+    new[..5].copy_from_slice(&jmp);
+    // SAFETY: inside the memory made for it, which nothing runs yet; then the title's code,
+    // one instruction replaced whole by a jump and no-ops that nothing jumps into.
+    unsafe {
+        std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+        *used += body.len().next_multiple_of(16);
+        match len {
+            5 => patch(at, <[u8; 5]>::try_from(&code[..5]).ok().unwrap_or_default(), <[u8; 5]>::try_from(&new[..5]).unwrap_or_default()),
+            6 => patch(at, <[u8; 6]>::try_from(&code[..6]).ok().unwrap_or_default(), <[u8; 6]>::try_from(&new[..6]).unwrap_or_default()),
+            7 => patch(at, <[u8; 7]>::try_from(&code[..7]).ok().unwrap_or_default(), <[u8; 7]>::try_from(&new[..7]).unwrap_or_default()),
+            _ => patch(at, <[u8; 8]>::try_from(&code[..8]).ok().unwrap_or_default(), new),
+        }
+    }
+}
+
 /// The aligned 16 bytes `word` around address `at` with the bytes at `at` replaced; `None`
 /// where they do not all lie in those 16. (16 and not 8: the title's busiest one lies over the
 /// end of its 8 and took 28,000 exceptions a second, run cpu-6.)
@@ -523,6 +627,37 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             ];
             *regs[r as usize & 15] = cpu;
         }
+        ConsoleOnly::Extrq { .. } | ConsoleOnly::Insertq { .. } => {
+            // The forms with immediate fields: replaced, the next pass does not fault. (This
+            // pass is emulated below all the same.)
+            if patches_bitfields()
+                && matches!(what, ConsoleOnly::Extrq { src: None, .. } | ConsoleOnly::Insertq { reg: false, .. })
+                // SAFETY: the title's code, where the instruction just faulted.
+                && unsafe { patch_bitfield(what, rip, code, len) }
+            {
+                #[cfg(feature = "diagnostics")]
+                sites::patched();
+            }
+            emulate_bitfield(ctx, what);
+        }
+    }
+    ctx.Rip += len as u64;
+    // How often this runs at all (each one is an exception: a trip into Windows and back).
+    let emulated = EMULATED.fetch_add(1, Relaxed) + 1;
+    if emulated >= 1 << 16 && emulated.is_power_of_two() {
+        tracing::info!(
+            emulated,
+            asked = ASKED.load(Relaxed),
+            zeroed_mb = ZEROED.load(Relaxed) >> 20,
+            "console CPU instructions emulated so far, the times Windows was asked about memory for them, and what clzero loops zeroed"
+        );
+    }
+    CONTINUE_EXECUTION
+}
+
+/// `insertq`/`extrq` on the context's XMM registers.
+fn emulate_bitfield(ctx: &mut CONTEXT, what: ConsoleOnly) {
+    match what {
         // the low quadword changes; the high one is zeroed, as a Zen 5 does
         ConsoleOnly::Extrq { dst, src, len, idx } => {
             // SAFETY: the context's XMM registers (CONTEXT_FLOATING_POINT is captured for exceptions).
@@ -547,24 +682,81 @@ pub(crate) unsafe fn emulate(ctx: &mut CONTEXT) -> i32 {
             d.Low = decode::insertq(d.Low, s.Low, len, idx);
             d.High = 0;
         }
+        _ => {}
     }
-    ctx.Rip += len as u64;
-    // How often this runs at all (each one is an exception: a trip into Windows and back).
-    let emulated = EMULATED.fetch_add(1, Relaxed) + 1;
-    if emulated >= 1 << 16 && emulated.is_power_of_two() {
-        tracing::info!(
-            emulated,
-            asked = ASKED.load(Relaxed),
-            zeroed_mb = ZEROED.load(Relaxed) >> 20,
-            "console CPU instructions emulated so far, the times Windows was asked about memory for them, and what clzero loops zeroed"
-        );
-    }
-    CONTINUE_EXECUTION
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Each `insertq`/`extrq` stub, run: the destination's low quadword as the emulation makes
+    /// it, its high one zeroed, the stub returning behind the instruction it stands for.
+    #[test]
+    fn bitfield_stubs_do_what_the_emulation_does() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_EXECUTE_READWRITE, VirtualAlloc, VirtualFree};
+        let cases = [
+            (ConsoleOnly::Insertq { dst: 0, src: 1, reg: false, len: 16, idx: 16 }, 7usize),
+            (ConsoleOnly::Insertq { dst: 0, src: 1, reg: false, len: 0, idx: 0 }, 6),
+            (ConsoleOnly::Insertq { dst: 0, src: 1, reg: false, len: 8, idx: 60 }, 6),
+            (ConsoleOnly::Insertq { dst: 0, src: 1, reg: false, len: 1, idx: 63 }, 6),
+            (ConsoleOnly::Extrq { dst: 0, src: None, len: 4, idx: 8 }, 6),
+            (ConsoleOnly::Extrq { dst: 0, src: None, len: 0, idx: 0 }, 6),
+            (ConsoleOnly::Extrq { dst: 0, src: None, len: 20, idx: 50 }, 6),
+        ];
+        let (d, s) = (0x0123_4567_89ab_cdefu64, 0xfedc_ba98_7654_3210u64);
+        // SAFETY: a page of our own for the code, freed at the end.
+        let page = unsafe { VirtualAlloc(std::ptr::null(), 0x1000, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE) } as usize;
+        assert_ne!(page, 0);
+        for (what, len) in cases {
+            let (at, stub) = (page, page + 0x100);
+            let body = bitfield_stub(what, at, len, stub).expect("a stub");
+            // SAFETY: inside the page; a `ret` where the instruction would end.
+            unsafe {
+                std::ptr::copy_nonoverlapping(body.as_ptr(), stub as *mut u8, body.len());
+                *((at + len) as *mut u8) = 0xc3;
+            }
+            let (low, high): (u64, u64);
+            // SAFETY: the stub keeps every general register and the flags, and returns.
+            unsafe {
+                std::arch::asm!(
+                    "movq xmm0, r12",
+                    "pinsrq xmm0, r12, 1",
+                    "movq xmm1, r13",
+                    "call r14",
+                    "movq r12, xmm0",
+                    "pextrq r13, xmm0, 1",
+                    inout("r12") d => low,
+                    inout("r13") s => high,
+                    in("r14") stub,
+                    out("xmm0") _,
+                    out("xmm1") _,
+                    clobber_abi("C"),
+                );
+            }
+            let want = match what {
+                ConsoleOnly::Insertq { len, idx, .. } => decode::insertq(d, s, len, idx),
+                ConsoleOnly::Extrq { len, idx, .. } => decode::extrq(d, len, idx),
+                _ => unreachable!(),
+            };
+            assert_eq!(low, want, "{what:?}");
+            assert_eq!(high, 0, "{what:?}");
+        }
+        // SAFETY: ours, nothing runs in it any more.
+        unsafe { VirtualFree(page as *mut _, 0, MEM_RELEASE) };
+    }
+
+    #[test]
+    fn bitfield_stubs_leave_register_fields_to_the_emulation() {
+        assert!(bitfield_stub(ConsoleOnly::Insertq { dst: 0, src: 1, reg: true, len: 0, idx: 0 }, 0x1000, 5, 0x2000).is_none());
+        assert!(bitfield_stub(ConsoleOnly::Extrq { dst: 0, src: Some(1), len: 0, idx: 0 }, 0x1000, 4, 0x2000).is_none());
+    }
+
+    #[test]
+    fn movq_encodes_high_registers() {
+        assert_eq!(movq(true, 0, 0), [0x66, 0x48, 0x0f, 0x7e, 0xc0]);
+        assert_eq!(movq(false, 9, 1), [0x66, 0x4c, 0x0f, 0x6e, 0xc9]);
+    }
 
     #[test]
     fn wait_instructions_are_replaced_inside_sixteen_aligned_bytes() {
