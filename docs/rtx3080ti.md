@@ -32,6 +32,22 @@ time. In play (background walks, two pairs) the medians stayed within noise
 (60.9 / 64.4 ms against 60.9 / 65.2); frames over 100 ms: 1 and 2 against 2
 and 13.
 
+## Other forks looked at (2026-11-28)
+
+- MatyEjsr/VIctory-RTX3090 (29.9 fps steady on a 7800X3D, where this base
+  measured 22.5): its big win, `VICTORY_GPU_ONLY_COPYBACK=2` (from
+  maren-halv/VIctory-Fast), ported on branch `try-gpu-only` (not merged):
+  0 buffers promoted here, medians 59.5 / 58.5 ms against 59.4 / 58.6. This
+  base copies back through the landing (`VICTORY_LAND`, ~330 pieces and ~5 MB
+  a frame), which the port does not hook.
+- Its launcher's switch values (SUBMIT_FRAMES=2, SUBMIT_DEPTH=128,
+  WIDE_SPIN=250, WIDE_THREADS=3, JOIN_PARTS=12, JOIN_LISTS=96,
+  LATE_WAIT_LISTS=512, LEVELS_ON_DEMAND=1, RIPE_BLOCKS=4, MEMORY_MAP=0): not
+  measured cleanly yet.
+- trustno1-coder/VIctory-NVIDIA since our base: mouse and keyboard controls,
+  MFG Unlocker loading (a third-party DLL for DLSS frame generation on RTX 30;
+  not tried).
+
 ## Not to do
 
 `--fps` below 30: it sets the title's clock too (`VICTORY_FRAME_INTERVAL_US`), and
