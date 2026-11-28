@@ -2457,7 +2457,7 @@ pub(crate) fn mirrored_line(frames: f64) {
     let [compared, sent, runs] = [0, 1, 2].map(|i| MIRRORED[i].swap(0, Ordering::Relaxed) as f64 / frames);
     if compared > 0.0 {
         tracing::info!(
-            "write-combined copies in card memory the CPU maps, per frame (VICTORY_WC_BAR_EXACT): {:.1} MB of title              memory compared, {:.2} MB in {runs:.0} runs written through the bus",
+            "write-combined copies in card memory the CPU maps, per frame (VICTORY_WC_BAR_EXACT): {:.1} MB of title memory compared, {:.2} MB in {runs:.0} runs written through the bus",
             compared / 1e6,
             sent / 1e6
         );
