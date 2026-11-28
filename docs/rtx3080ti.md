@@ -14,6 +14,24 @@ log's 5-second frame time lines.
 | XMA decoder at `THREAD_PRIORITY_HIGHEST` (`eb5e0e9`) | with every processor busy the decoder came late and sound broke up |
 | FSR 3 frame generation 2x at the title's own 30 | about 13-17 native frames, 25-33 shown |
 
+## BCPack decoder
+
+The texture unpacker runs on the DirectStorage workers. On 4,352 chunks the
+title streamed in a walk through the prison (`VICTORY_BCPACK_DUMP=<dir>` saves
+them; `bcpack_real_bench` reads them back and checks every output byte):
+
+| Format | Before | After |
+|---|---|---|
+| BC1 (88 % of the bytes) | 48 MB/s | 115 MB/s |
+| BC5 | 32 MB/s | 95 MB/s |
+| BC7 | 15 MB/s | 33 MB/s |
+
+The lanes' steps run 8 at a time with AVX2 (headers and fragment ends one by
+one, as before), BC7 index sets and endpoint channels are packed a word at a
+time. In play (background walks, two pairs) the medians stayed within noise
+(60.9 / 64.4 ms against 60.9 / 65.2); frames over 100 ms: 1 and 2 against 2
+and 13.
+
 ## Not to do
 
 `--fps` below 30: it sets the title's clock too (`VICTORY_FRAME_INTERVAL_US`), and

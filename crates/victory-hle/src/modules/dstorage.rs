@@ -1722,9 +1722,13 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     into_destination(request, size, |out| match tables {
         Some(tables) => {
             let _bcpack = victory_gpu::timeline::span("streaming: BCPack");
-            bcpack::decode(bc, &source, out, tables)
+            let unpacked = bcpack::decode(bc, &source, out, tables)
                 .map(|()| out.len())
-                .map_err(|e| fail(INVALID_DATA, &e.to_string()))
+                .map_err(|e| fail(INVALID_DATA, &e.to_string()));
+            if unpacked.is_ok() {
+                bcpack_dump(bc, &source, out);
+            }
+            unpacked
         }
         None => {
             let _zlib = victory_gpu::timeline::span("streaming: zlib");
@@ -1738,6 +1742,33 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// `VICTORY_BCPACK_DUMP=<dir>`: the title's packed BCPack chunks with what
+/// they unpacked to, as `<n>.bc<format>` and `<n>.out` (the layout of
+/// victory-formats' `reference_chunks` test), up to 1 GB, every request
+/// until 4000 of them, then every 16th.
+fn bcpack_dump(bc: u8, source: &[u8], out: &[u8]) {
+    static DIR: OnceLock<Option<std::path::PathBuf>> = OnceLock::new();
+    static SEEN: AtomicU64 = AtomicU64::new(0);
+    static WRITTEN: AtomicU64 = AtomicU64::new(0);
+    let Some(dir) = DIR.get_or_init(|| {
+        let dir = std::path::PathBuf::from(std::env::var_os("VICTORY_BCPACK_DUMP")?);
+        std::fs::create_dir_all(&dir).ok()?;
+        Some(dir)
+    }) else {
+        return;
+    };
+    let n = SEEN.fetch_add(1, Ordering::Relaxed);
+    if n >= 4000 && n % 16 != 0 {
+        return;
+    }
+    let size = (source.len() + out.len()) as u64;
+    if WRITTEN.fetch_add(size, Ordering::Relaxed) + size > 1 << 30 {
+        return;
+    }
+    let _ = std::fs::write(dir.join(format!("{n:06}.bc{bc}")), source);
+    let _ = std::fs::write(dir.join(format!("{n:06}.out")), out);
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream
