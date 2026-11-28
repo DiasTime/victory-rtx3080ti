@@ -691,6 +691,17 @@ fn wake_decoder() {
             std::thread::Builder::new()
                 .name("victory XMA decoder".into())
                 .spawn(|| {
+                    // Above the layer's helpers (above normal): the rings
+                    // last a few milliseconds, and with every processor busy
+                    // (a 6+4 core CPU in the world) a decoder at normal
+                    // priority came late and the sound broke up. It takes a
+                    // quarter of a core at most.
+                    #[cfg(windows)]
+                    // SAFETY: our own thread.
+                    unsafe {
+                        use windows_sys::Win32::System::Threading::{GetCurrentThread, SetThreadPriority, THREAD_PRIORITY_HIGHEST};
+                        SetThreadPriority(GetCurrentThread(), THREAD_PRIORITY_HIGHEST);
+                    }
                     loop {
                         xma().pump();
                         // A 256-byte output block lasts 2.7 ms at 48 kHz mono.
