@@ -429,6 +429,40 @@ fn title_priority(asked: i32) -> i32 {
     }
 }
 
+/// The title's affinity masks, with the core kept for the submitting thread
+/// left out of them (`victory_gpu::cores::kept_for_submitting`, with
+/// `VICTORY_SUBMIT_CORE=1`): a mask outranks the process's default sets, and
+/// the title pins its threads to processors as on the console. A mask of that
+/// core alone stays as it is. The first masks are logged.
+pub extern "system" fn SetThreadGroupAffinity(
+    thread: *mut c_void,
+    affinity: *const windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+    previous: *mut windows_sys::Win32::System::SystemInformation::GROUP_AFFINITY,
+) -> i32 {
+    static SEEN: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+    if affinity.is_null() {
+        // SAFETY: passed on as given.
+        return unsafe { windows_sys::Win32::System::Threading::SetThreadGroupAffinity(thread, affinity, previous) };
+    }
+    // SAFETY: the title passes a valid structure.
+    let mut wanted = unsafe { *affinity };
+    let kept = victory_gpu::cores::kept_for_submitting();
+    let asked = wanted.Mask;
+    if kept != 0 && wanted.Group == 0 && asked & !kept != 0 {
+        wanted.Mask = asked & !kept;
+    }
+    if SEEN.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 64 {
+        tracing::info!(
+            group = wanted.Group,
+            asked = format_args!("{asked:#x}"),
+            given = format_args!("{:#x}", wanted.Mask),
+            "the title's thread affinity"
+        );
+    }
+    // SAFETY: the title's thread handle; our copy of its structure.
+    unsafe { windows_sys::Win32::System::Threading::SetThreadGroupAffinity(thread, &wanted, previous) }
+}
+
 /// [`title_priority`].
 pub extern "system" fn SetThreadPriority(thread: *mut c_void, priority: i32) -> i32 {
     static AS_SET: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -473,6 +507,7 @@ pub(crate) fn module() -> HleModule {
             hle_export!(TerminateProcess),
             hle_export!(SetUnhandledExceptionFilter),
             hle_export!(SetThreadPriority),
+            hle_export!(SetThreadGroupAffinity),
         ],
     }
 }

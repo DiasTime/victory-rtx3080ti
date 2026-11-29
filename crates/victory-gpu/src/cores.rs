@@ -5,6 +5,12 @@
 /// The system's processor sets of group 0: each one's id and its efficiency
 /// class (higher is faster).
 fn cpu_sets() -> Vec<(u32, u8)> {
+    cpu_sets_with_cores().into_iter().map(|(id, class, ..)| (id, class)).collect()
+}
+
+/// [`cpu_sets`], each with its physical core's index (two sets of one core
+/// are its two hardware threads) and its logical processor's.
+fn cpu_sets_with_cores() -> Vec<(u32, u8, u8, u8)> {
     use windows_sys::Win32::System::SystemInformation::{GetSystemCpuSetInformation, SYSTEM_CPU_SET_INFORMATION};
     use windows_sys::Win32::System::Threading::GetCurrentProcess;
     let mut bytes = 0u32;
@@ -24,7 +30,7 @@ fn cpu_sets() -> Vec<(u32, u8)> {
         // SAFETY: the record's type is CpuSet (the only one there is).
         let set = unsafe { &info.Anonymous.CpuSet };
         if set.Group == 0 {
-            sets.push((set.Id, set.EfficiencyClass));
+            sets.push((set.Id, set.EfficiencyClass, set.CoreIndex, set.LogicalProcessorIndex));
         }
         at += info.Size as usize;
     }
@@ -36,6 +42,98 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
     let best = sets.iter().map(|c| c.1).max().unwrap_or(0);
     let fast: Vec<u32> = sets.iter().filter(|c| c.1 == best).map(|c| c.0).collect();
     if fast.len() == sets.len() { Vec::new() } else { fast }
+}
+
+/// `VICTORY_SUBMIT_CORE=1`: the submitting thread gets a fast core of its own,
+/// both of its hardware threads: it runs on one of them, nothing else of the
+/// process on either (the process's default sets leave the core out, and so do
+/// the fast cores our helpers ask for), at `VICTORY_SUBMIT_PRIORITY` (2,
+/// highest; it was above normal). Off by default.
+///
+/// Why: it is the frame's wall, always busy with a submission, and yet a
+/// profile of a walk (i5-13400F, 6 fast cores with two threads each and 4
+/// slow ones, all of them busy) had it on a processor 65 % of the time; with
+/// the title's threads, eight translating lists and our helpers all about,
+/// it shared its core with one of them or waited for one.
+fn submit_core_asked() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_CORE").is_some_and(|v| v == "1"))
+}
+
+/// With [`submit_core_asked`], where the processor has two kinds of cores and
+/// at least three fast ones: the set the submitting thread runs on, both sets
+/// of its core, and every set of the others. The last fast core is taken (the
+/// first takes most of the system's interrupts). Also the mask of its two
+/// logical processors.
+fn carved() -> Option<&'static (u32, Vec<u32>, Vec<u32>, usize)> {
+    static CARVED: std::sync::OnceLock<Option<(u32, Vec<u32>, Vec<u32>, usize)>> = std::sync::OnceLock::new();
+    CARVED
+        .get_or_init(|| {
+            if !submit_core_asked() {
+                return None;
+            }
+            let sets = cpu_sets_with_cores();
+            let fast = fast_of(&sets.iter().map(|s| (s.0, s.1)).collect::<Vec<_>>());
+            let mut cores: Vec<u8> = sets.iter().filter(|s| fast.contains(&s.0)).map(|s| s.2).collect();
+            cores.sort_unstable();
+            cores.dedup();
+            if cores.len() < 3 {
+                tracing::info!(fast_cores = cores.len(), "VICTORY_SUBMIT_CORE=1: too few fast cores to keep one for the submitting thread");
+                return None;
+            }
+            let core = *cores.last()?;
+            let siblings: Vec<u32> = sets.iter().filter(|s| s.2 == core).map(|s| s.0).collect();
+            let rest: Vec<u32> = sets.iter().filter(|s| s.2 != core).map(|s| s.0).collect();
+            let mask = sets.iter().filter(|s| s.2 == core && u32::from(s.3) < usize::BITS).fold(0usize, |m, s| m | 1 << s.3);
+            Some((siblings[0], siblings, rest, mask))
+        })
+        .as_ref()
+}
+
+/// The logical processors of group 0 kept for the submitting thread
+/// ([`submit_core_asked`]; 0: none): the title's own affinity masks leave them
+/// out (`victory_hle`'s `SetThreadGroupAffinity`), as the process's default sets do.
+pub fn kept_for_submitting() -> usize {
+    carved().map_or(0, |c| c.3)
+}
+
+/// The calling thread, the submitting one, on its own core ([`submit_core_asked`]),
+/// and the rest of the process off it. Else as [`keep_on_fast_cores`].
+pub(crate) fn keep_submit_on_its_own_core() {
+    use windows_sys::Win32::System::Threading::{
+        GetCurrentProcess, GetCurrentThread, SetProcessDefaultCpuSets, SetThreadPriority, SetThreadSelectedCpuSets,
+    };
+    let Some((mine, siblings, rest, _)) = carved() else {
+        keep_on_fast_cores("victory-submit");
+        // `VICTORY_SUBMIT_CORE=prio`: no core of its own, only the priority.
+        if std::env::var_os("VICTORY_SUBMIT_CORE").is_some_and(|v| v == "prio") {
+            let priority = std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(2).clamp(-2, 2);
+            // SAFETY: this thread's own priority.
+            let raised = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+            tracing::info!(priority, raised, "the submitting thread's priority (VICTORY_SUBMIT_CORE=prio)");
+        }
+        return;
+    };
+    // SAFETY: our own process and thread, and lists of the system's own set ids.
+    let (process, thread) = unsafe {
+        (
+            SetProcessDefaultCpuSets(GetCurrentProcess(), rest.as_ptr(), rest.len() as u32),
+            SetThreadSelectedCpuSets(GetCurrentThread(), mine, 1),
+        )
+    };
+    let priority = std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(2).clamp(-2, 2);
+    // SAFETY: this thread's own priority.
+    let raised = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
+    tracing::info!(
+        set = *mine,
+        core = ?siblings,
+        others = rest.len(),
+        process = process != 0,
+        thread = thread != 0,
+        priority,
+        raised,
+        "the submitting thread has a fast core of its own, the rest of the process the other processors (VICTORY_SUBMIT_CORE=1)"
+    );
 }
 
 /// `VICTORY_FAST_CORES`: 0: no thread asks; 1: the threads a frame waits for
@@ -96,7 +194,12 @@ fn ask(what: &str, from: u32) {
     static FAST: std::sync::OnceLock<(Vec<u32>, usize)> = std::sync::OnceLock::new();
     let (fast, of) = FAST.get_or_init(|| {
         let sets = cpu_sets();
-        (fast_of(&sets), sets.len())
+        let mut fast = fast_of(&sets);
+        // The submitting thread's own core is nobody else's.
+        if let Some((_, siblings, ..)) = carved() {
+            fast.retain(|id| !siblings.contains(id));
+        }
+        (fast, sets.len())
     });
     // All alike (or nothing known): nothing to ask for.
     if fast.is_empty() {
