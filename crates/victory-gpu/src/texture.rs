@@ -16,6 +16,7 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod glyphs;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -48,6 +49,9 @@ pub(crate) struct Staging {
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     layout: victory_formats::texture::Layout,
+    /// The host copy's DXGI format, for 2D textures only (0 for others):
+    /// what [`glyphs`] looks at.
+    format_2d: u32,
     /// Mips per array slice, of the title's texture.
     mips: u32,
     /// The first of them that is read and uploaded
@@ -1799,6 +1803,35 @@ impl Staging {
                 return;
             }
         }
+        if self.format_2d != 0
+            && let Some(first) = self.footprints.first()
+            && glyphs::looking(self.format_2d, first.Footprint.Width, first.Footprint.Height)
+        {
+            let parts = self
+                .footprints
+                .iter()
+                .zip(&self.rows)
+                .enumerate()
+                .map(|(i, (footprint, &rows))| {
+                    let f = footprint.Footprint;
+                    let len = (f.RowPitch as usize * rows as usize)
+                        .min(self.bytes.saturating_sub(footprint.Offset) as usize);
+                    glyphs::Part {
+                        mip: self.part(i).0,
+                        width: f.Width,
+                        height: f.Height,
+                        pitch: f.RowPitch as usize,
+                        rows: rows as usize,
+                        // SAFETY: subresource `i`'s part of the mapped staging
+                        // buffer; the parts do not overlap.
+                        bytes: unsafe {
+                            std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
+                        },
+                    }
+                })
+                .collect();
+            glyphs::detiled(self.format_2d, self.mips, self.memory as usize, parts);
+        }
     }
 }
 
@@ -2242,6 +2275,11 @@ fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> O
         footprints,
         rows,
         layout,
+        format_2d: if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && d.DepthOrArraySize == 1 {
+            d.Format.0 as u32
+        } else {
+            0
+        },
         mips,
         first,
         level0,

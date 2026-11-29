@@ -311,6 +311,22 @@ fn kind(index: usize) -> u32 {
     }
 }
 
+/// The pads' vendor, product and family: none by default (zeros, as
+/// before). `VICTORY_PAD_AS=dualsense` says Sony's DualSense over HID,
+/// `xbox` an Xbox Series pad: to see whether the title picks its button
+/// pictures by them (it reads the id; the rest is there to read).
+fn pad_identity(mut info: DeviceInfo) -> DeviceInfo {
+    const HID: i32 = 3;
+    const XBOX_ONE: i32 = 1;
+    match std::env::var("VICTORY_PAD_AS").as_deref() {
+        Ok("dualsense") => (info.vendor, info.product, info.family) = (0x054C, 0x0CE6, HID),
+        Ok("dualshock4") => (info.vendor, info.product, info.family) = (0x054C, 0x09CC, HID),
+        Ok("xbox") => (info.vendor, info.product, info.family) = (0x045E, 0x0B12, XBOX_ONE),
+        _ => {}
+    }
+    info
+}
+
 impl Device {
     fn new(index: usize) -> Device {
         let mut id = [0; 32];
@@ -325,6 +341,7 @@ impl Device {
             rumble_motors: if index <= FALLBACK { 0x3 } else { 0 },
             ..Default::default()
         };
+        let info = if index <= FALLBACK { pad_identity(info) } else { info };
         Device {
             vtable: &DEVICE,
             hub: std::ptr::null(),
