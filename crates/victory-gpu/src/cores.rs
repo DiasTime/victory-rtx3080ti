@@ -55,6 +55,14 @@ fn fast_of(sets: &[(u32, u8)]) -> Vec<u32> {
 /// slow ones, all of them busy) had it on a processor 65 % of the time; with
 /// the title's threads, eight translating lists and our helpers all about,
 /// it shared its core with one of them or waited for one.
+///
+/// By default (`VICTORY_SUBMIT_CORE` unset or `prio`) the thread keeps the
+/// fast cores it shares with the others and only runs at
+/// `VICTORY_SUBMIT_PRIORITY` (2, highest); `0`: above normal, as before.
+/// Walks on that PC, one build, runs interleaved: priority 57.2 / 54.9 ms,
+/// a core of its own 57.4 / 54.5 / 56.9 / 56.7 (helpers slower without the
+/// core, refreshes 21 ms a frame instead of 17), neither 56.9 / 60.2 / 62.0 /
+/// 59.4.
 fn submit_core_asked() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| std::env::var_os("VICTORY_SUBMIT_CORE").is_some_and(|v| v == "1"))
@@ -105,8 +113,9 @@ pub(crate) fn keep_submit_on_its_own_core() {
     };
     let Some((mine, siblings, rest, _)) = carved() else {
         keep_on_fast_cores("victory-submit");
-        // `VICTORY_SUBMIT_CORE=prio`: no core of its own, only the priority.
-        if std::env::var_os("VICTORY_SUBMIT_CORE").is_some_and(|v| v == "prio") {
+        // By default (or `VICTORY_SUBMIT_CORE=prio`): no core of its own, only
+        // the priority; `VICTORY_SUBMIT_CORE=0`: above normal, as before.
+        if std::env::var_os("VICTORY_SUBMIT_CORE").is_none_or(|v| v != "0") {
             let priority = std::env::var("VICTORY_SUBMIT_PRIORITY").ok().and_then(|v| v.trim().parse::<i32>().ok()).unwrap_or(2).clamp(-2, 2);
             // SAFETY: this thread's own priority.
             let raised = unsafe { SetThreadPriority(GetCurrentThread(), priority) } != 0;
