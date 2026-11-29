@@ -232,6 +232,20 @@ fn wait_resident() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
 }
 
+/// Whether an upload buffer is made not resident and waited for, as other
+/// new memory ([`wait_resident`]; `VICTORY_UPLOAD_WAIT_RESIDENT=1`). Off by
+/// default: it is made resident and nothing waits. An upload buffer holds our
+/// own bytes (staging blocks for textures, expanded vertices, fills) and is
+/// named only by lists recorded after it was made, which the system holds
+/// until it is mapped; no slot of a descriptor heap that lists already on the
+/// card read shows one, which was what lost the device without the wait. The
+/// wait cost the submitting and list threads 2-7 ms a frame, and up to 651 ms
+/// once for a 64 MiB staging block (85 % of the PC's memory in use).
+fn upload_waits_resident() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_WAIT_RESIDENT").is_some_and(|v| v == "1"))
+}
+
 /// The flag memory is made with that [`resident`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
@@ -316,6 +330,9 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
         }
     }
     let us = started.elapsed().as_micros() as u64;
+    if us >= 30_000 {
+        tracing::info!(ms = us as f64 / 1000.0, thread = std::thread::current().name().unwrap_or("the title's"), "a long wait for new memory to be mapped");
+    }
     MAPPED[0].fetch_add(1, Ordering::Relaxed);
     MAPPED[1].fetch_add(us, Ordering::Relaxed);
     MAPPED[2].fetch_max(us, Ordering::Relaxed);
@@ -334,7 +351,10 @@ pub(crate) fn mapped(device: &ID3D12Device) -> windows::core::Result<()> {
 static MAPPED: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
 
 /// New memory (made with [`not_resident`]) is resident when this returns.
-pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> windows::core::Result<()> {
+///
+/// Its time is counted under `site` ([`resident_line`]); a wait of 30 ms or
+/// more is logged with the thread it held.
+pub(crate) fn resident_at(device: &ID3D12Device, object: &impl Interface, site: &'static str) -> windows::core::Result<()> {
     if !wait_resident() {
         return Ok(());
     }
@@ -343,6 +363,16 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     // SAFETY: a live heap or resource of the device's.
     let made = unsafe { device.MakeResident(&[Some(object)]) };
     let us = started.elapsed().as_micros() as u64;
+    {
+        let mut sites = RESIDENT_SITES.lock().unwrap_or_else(|e| e.into_inner());
+        let entry = sites.entry(site).or_insert((0, 0, 0));
+        entry.0 += 1;
+        entry.1 += us;
+        entry.2 = entry.2.max(us);
+    }
+    if us >= 30_000 {
+        tracing::info!(site, ms = us as f64 / 1000.0, thread = std::thread::current().name().unwrap_or("the title's"), "a long wait for new memory to be resident");
+    }
     RESIDENT[0].fetch_add(1, Ordering::Relaxed);
     RESIDENT[1].fetch_add(us, Ordering::Relaxed);
     RESIDENT[2].fetch_max(us, Ordering::Relaxed);
@@ -359,8 +389,25 @@ pub(crate) fn resident(device: &ID3D12Device, object: &impl Interface) -> window
     made
 }
 
-/// Times, microseconds and the longest of [`resident`].
+/// Times, microseconds and the longest of [`resident_at`].
 static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// [`resident_at`]'s waits by where they were asked: times, microseconds, the
+/// longest; since the last [`resident_line`].
+static RESIDENT_SITES: Mutex<std::collections::BTreeMap<&'static str, (u64, u64, u64)>> = Mutex::new(std::collections::BTreeMap::new());
+
+/// For the frame-rate line: the waits for new memory by site.
+pub(crate) fn resident_line(frames: f64) {
+    let sites = std::mem::take(&mut *RESIDENT_SITES.lock().unwrap_or_else(|e| e.into_inner()));
+    if sites.is_empty() {
+        return;
+    }
+    let text: Vec<String> = sites
+        .iter()
+        .map(|(site, (n, us, most))| format!("{site} {:.1}x {:.2} ms (longest {:.1})", *n as f64 / frames, *us as f64 / 1000.0 / frames, *most as f64 / 1000.0))
+        .collect();
+    tracing::info!("waits for new memory to be resident per frame, by site: {}", text.join("; "));
+}
 
 /// Whether memory the card was given stays with it while there is room (on
 /// by default; `VICTORY_KEEP_FREED=0`: it is given back as before). A shader
@@ -9576,7 +9623,7 @@ impl Host {
             self.device
                 .CreateCommittedResource(
                     &heap,
-                    not_resident(),
+                    if upload_waits_resident() { not_resident() } else { D3D12_HEAP_FLAG_NONE },
                     &desc,
                     D3D12_RESOURCE_STATE_GENERIC_READ,
                     None,
@@ -9584,7 +9631,9 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    if upload_waits_resident() {
+                        resident_at(&self.device, b, "upload buffer")?;
+                    }
                     b.Map(0, None, Some(&mut data))
                 })
         };
@@ -9801,6 +9850,7 @@ impl Meter {
         spans::line(frames);
         crate::shadow::back_line(frames);
         crate::pace::line(frames);
+        resident_line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
@@ -10891,7 +10941,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_at(&self.device, b, "shared buffer")?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -10980,7 +11030,7 @@ impl Host {
                 )
                 .and_then(|()| {
                     let b = buffer.as_ref().ok_or_else(windows::core::Error::empty)?;
-                    resident(&self.device, b)?;
+                    resident_at(&self.device, b, "mapped card buffer")?;
                     mapped(&self.device)?;
                     b.Map(0, None, Some(&mut data))
                 })
@@ -11033,7 +11083,7 @@ impl Host {
         if let Some(b) = &buffer {
             crate::book::made(b, || "an unordered access buffer".into());
         }
-        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident(&self.device, b))).and_then(|()| mapped(&self.device));
+        let made = made.and_then(|()| buffer.as_ref().map_or(Ok(()), |b| resident_at(&self.device, b, "uav buffer"))).and_then(|()| mapped(&self.device));
         match made {
             Ok(()) => buffer,
             Err(e) => {
