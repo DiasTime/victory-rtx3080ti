@@ -47,6 +47,20 @@ room to spare. The title's clock (`--fps 30`) is not touched.
   out the generated frame in front of a frame the title starts its upscaler
   over at (`VICTORY_FSR_CUT_OFF=0`: as before), and logs the cuts.
 - F1: EVEN FRAMES (15 / 20 / 30 / off), changed live (`f5f6d97`).
+- Waits for new memory (`resident_at`, counted by site from `021b5b3`):
+  upload buffers 6-11 a frame and 2-7 ms, up to 651 ms on the submitting
+  thread for a 64 MiB staging block; host copies of title buffers 5-8 a
+  frame, 3-6 ms. Upload buffers are now made resident with no wait
+  (`VICTORY_UPLOAD_WAIT_RESIDENT=1`: as before), and texture blocks are made
+  outside the pool's lock (upstream `7392f58`). Two pairs, launcher settings:
+  frames over 100 ms 6 + 18 against 22 + 14, worst 143 / 447 ms against
+  301 / 302; no device loss. The longest waits left are the host copies'
+  on `victory-ahead`, the thread that makes 64 KiB buffers ahead, which no
+  frame waits for. `VICTORY_EARLY_ALL=1` (every pipeline made when the title
+  creates it): one run, 123 frames over 100 ms, median 72.8 ms; off.
+- Left: bursts of 150-450 ms when a new area streams in (dozens of title
+  buffers getting card copies a frame, the texture room full for a moment,
+  decoration bakes, new pipelines).
 
 ## The submitting thread's priority and core (2026-11-29)
 
