@@ -61,6 +61,20 @@ room to spare. The title's clock (`--fps 30`) is not touched.
 - Left: bursts of 150-450 ms when a new area streams in (dozens of title
   buffers getting card copies a frame, the texture room full for a moment,
   decoration bakes, new pipelines).
+- What holds those frames (diagnostics build, `VICTORY_TIMELINE` at the
+  walk's end, 37 frames of 90 ms or more of 160): on each one's chain about
+  35 ms of streaming (DirectStorage reading the source, zlib, BCPack), 26 ms
+  of the title's own code on its main thread, 16 ms of the title's
+  `XMemMapPhysicalPages`, 11 ms of threads woken and not running yet, and
+  list calls of 300-400 ms on the list threads (most of it outside our
+  spans; `execute_indirect` 36-41 ms a frame in calls of 50 us or more). A
+  sampling profile of the list threads there: 79 % idle, `State::bind`
+  14 %, nothing else above 9 %.
+- The title's archives read through the host's file cache (sunmisc's
+  `def7cda`, `082c5c3`, branch `try-files`): in the scene 12 s sooner (66 s
+  against 78 s, both runs), but frames over 100 ms 36 + 11 against 18 + 17,
+  worst 484 / 193 against 304 / 304 ms (85 % of the PC's memory in use: the
+  cache competes with the title). Not taken.
 
 ## The submitting thread's priority and core (2026-11-29)
 
