@@ -9,18 +9,38 @@
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+/// The interval in nanoseconds (0: off; `u64::MAX`: not read yet). The F1
+/// menu's EVEN FRAMES changes it while the title runs ([`set`]).
+static EVERY_NS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+
+/// The interval for frames a second given as text (empty or not a rate: none).
+fn interval_of(fps: &str) -> u64 {
+    match fps.trim().parse::<f64>() {
+        Ok(fps) if (1.0..=1000.0).contains(&fps) => (1e9 / fps) as u64,
+        _ => 0,
+    }
+}
+
+/// Changes the rhythm at once (`VICTORY_NATIVE_FPS_CAP`'s value; empty: off).
+pub(crate) fn set(fps: &str) {
+    let ns = interval_of(fps);
+    EVERY_NS.store(ns, std::sync::atomic::Ordering::Relaxed);
+    *DUE.lock().unwrap_or_else(|e| e.into_inner()) = None;
+    tracing::info!(fps, ms = ns as f64 / 1e6, "presents held to an even rhythm (VICTORY_NATIVE_FPS_CAP), from the menu");
+}
+
 /// The interval asked for, if any.
 fn every() -> Option<Duration> {
-    static EVERY: std::sync::OnceLock<Option<Duration>> = std::sync::OnceLock::new();
-    *EVERY.get_or_init(|| {
-        let fps: f64 = std::env::var("VICTORY_NATIVE_FPS_CAP").ok()?.trim().parse().ok()?;
-        if !(1.0..=1000.0).contains(&fps) {
-            return None;
+    use std::sync::atomic::Ordering::Relaxed;
+    let mut ns = EVERY_NS.load(Relaxed);
+    if ns == u64::MAX {
+        ns = interval_of(&std::env::var("VICTORY_NATIVE_FPS_CAP").unwrap_or_default());
+        if EVERY_NS.compare_exchange(u64::MAX, ns, Relaxed, Relaxed).is_ok() && ns != 0 {
+            tracing::info!(ms = ns as f64 / 1e6, "presents held to an even rhythm (VICTORY_NATIVE_FPS_CAP)");
         }
-        let every = Duration::from_secs_f64(1.0 / fps);
-        tracing::info!(fps, ms = every.as_secs_f64() * 1e3, "presents held to an even rhythm (VICTORY_NATIVE_FPS_CAP)");
-        Some(every)
-    })
+        ns = EVERY_NS.load(Relaxed);
+    }
+    (ns != 0).then(|| Duration::from_nanos(ns))
 }
 
 /// When the next present is due.
