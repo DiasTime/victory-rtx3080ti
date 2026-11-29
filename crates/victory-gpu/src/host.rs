@@ -246,7 +246,7 @@ fn upload_waits_resident() -> bool {
     *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_WAIT_RESIDENT").is_some_and(|v| v == "1"))
 }
 
-/// The flag memory is made with that [`resident`] waits for.
+/// The flag memory is made with that [`resident_at`] waits for.
 pub(crate) fn not_resident() -> D3D12_HEAP_FLAGS {
     if wait_resident() { D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT } else { D3D12_HEAP_FLAG_NONE }
 }
