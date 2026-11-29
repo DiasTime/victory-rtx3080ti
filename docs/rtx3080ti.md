@@ -13,6 +13,31 @@ log's 5-second frame time lines.
 | A page file of 40 GB (32 GB RAM) | commit had 1 GB left before; the layer's pressure mode throttled streaming from the first frames |
 | XMA decoder at `THREAD_PRIORITY_HIGHEST` (`eb5e0e9`) | with every processor busy the decoder came late and sound broke up |
 | FSR 3 frame generation 2x at the title's own 30 | about 13-17 native frames, 25-33 shown |
+| The submitting thread at `THREAD_PRIORITY_HIGHEST` (`0ac7813`; `VICTORY_SUBMIT_CORE=0` turns it off) | four interleaved pairs, all one way: 57.2 / 54.9 / 57.7 / 59.0 ms against 62.0 / 59.4 / 58.8 / 62.7, ~3.5 ms (~6 %) a frame |
+
+## The submitting thread's priority and core (2026-11-29)
+
+A profile of a walk had the submitting thread on a processor about 65 % of
+the time (29.3 s of processor time in 45 s) although it was in a submission
+92 % of it: the title's threads, eight translating lists and our helpers
+(all at its priority, above normal) kept every one of the 16 busy. Branch
+`try-core` (merged) gives it either a fast core of its own, both hardware
+threads (`VICTORY_SUBMIT_CORE=1`: the process's default CPU sets and the
+helpers' fast cores leave it out; the title's `SetThreadGroupAffinity` masks
+too, now through victory-hle, though the title made none) or only
+`THREAD_PRIORITY_HIGHEST` (the default now, `VICTORY_SUBMIT_PRIORITY`).
+One build, interleaved walks:
+
+| Submitting thread | Medians (ms) | p95 |
+|---|---|---|
+| above normal, as before | 56.9, 60.2, 62.0, 59.4 | 65.4, 69.3, 71.2, 68.8 |
+| a core of its own, highest | 57.4, 54.5, 56.9, 56.7 | 70.3, 64.9, 67.8, 67.5 |
+| highest only | 57.2, 54.9 | 66.0, 64.8 |
+
+With a core of its own the helpers lose two logical processors: its
+refreshes took 21 ms a frame instead of 17, and one run had 5 frames over
+100 ms. Highest only, against the installed build (`18005de`'s code): 57.7 /
+59.0 against 58.8 / 62.7.
 
 ## BCPack decoder
 
@@ -138,6 +163,11 @@ the next did not. Warmed, two pairs against this base:
 Worse here by ~6 ms and with stutters; not taken. (Its submitting thread:
 53 ms of preparing a frame, 10,094 refreshes in 40 flushes; this base's about
 48 and 8,300.)
+
+`VICTORY_TITLE_PRIORITIES=0` (the title's idle and lowest threads keep their
+priorities instead of below normal; Whiplash's preset sets it): two pairs,
+58.6 / 60.3 ms against 55.2 / 57.5, p95 68.5 / 71.1 against 64.9 / 66.8.
+Worse; off.
 
 Whiplash: no public repository of that name; the one related snapshot,
 Ancient-Souzou/Whiplash-Contribution (an AMD fork of the AvatarManz line),
