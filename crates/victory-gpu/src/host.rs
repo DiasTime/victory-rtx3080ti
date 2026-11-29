@@ -9800,6 +9800,7 @@ impl Meter {
         #[cfg(feature = "diagnostics")]
         spans::line(frames);
         crate::shadow::back_line(frames);
+        crate::pace::line(frames);
         submit_split_line(frames);
         fresh_open_line(frames);
         crate::heap_marks::line(frames);
@@ -10502,6 +10503,8 @@ impl Host {
             }
             #[cfg(feature = "diagnostics")]
             crate::replay::record::present(texture, state);
+            // An even rhythm, if asked for (`VICTORY_NATIVE_FPS_CAP`).
+            crate::pace::wait_turn();
             let mut showing = crate::timeline::span("the host's Present");
             // Frame generation: the frame's markers, constants and tags.
             let presenting = crate::streamline::present_begins(

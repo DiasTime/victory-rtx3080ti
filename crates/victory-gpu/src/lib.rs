@@ -29,6 +29,7 @@ mod copystat;
 mod faultbook;
 #[cfg(windows)]
 pub mod cores;
+mod pace;
 pub mod descriptor;
 pub mod device;
 #[cfg(windows)]
