@@ -27,6 +27,27 @@ and within 28-32 99 % of the time; frame-time medians 66.7 / 66.7 ms, p95
 66.8 / 67.0. Presents waited 11-12 ms a frame on average: real frames had
 room to spare. The title's clock (`--fps 30`) is not touched.
 
+## Stutter, faces and cutscene garbage (2026-11-29, the user's own session)
+
+- Most of the stutter in that session was ours: builds and a `preload` run
+  beside the game took it to 8-9 fps for minutes (60-266 frames over 100 ms a
+  minute). With nothing beside it: 0-16 such frames a minute, 150-490 ms each,
+  and every one looked at fell on new pipelines being made at their first
+  bind (shaders translated and host pipelines created mid-frame; 5,191 first
+  binds in 28 minutes). A `preload` after every change of the translator is
+  what keeps them away. Nothing heavy is run while the user plays.
+- Faces and hands: upstream's three fixes taken (`d0cf380` a prelude upload
+  rechecked at submission, the "confetti faces" of a baked skin texture
+  overwritten under THIN; `711a220` the heads' blend-shape map made at
+  pipeline creation; `59ec976` the face programs exempt from the LDS bounds,
+  "only eyes and teeth"). The last changes the shader cache's key: one
+  `preload`, about an hour on this PC, re-made everything.
+- Cutscene garbage (a milky blend of two shots, black teeth, the letterbox
+  bars filled): FSR 3 generated a frame across a camera cut. `ef9a551` leaves
+  out the generated frame in front of a frame the title starts its upscaler
+  over at (`VICTORY_FSR_CUT_OFF=0`: as before), and logs the cuts.
+- F1: EVEN FRAMES (15 / 20 / 30 / off), changed live (`f5f6d97`).
+
 ## The submitting thread's priority and core (2026-11-29)
 
 A profile of a walk had the submitting thread on a processor about 65 % of
