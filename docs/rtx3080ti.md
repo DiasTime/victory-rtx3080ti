@@ -15,6 +15,18 @@ log's 5-second frame time lines.
 | FSR 3 frame generation 2x at the title's own 30 | about 13-17 native frames, 25-33 shown |
 | The submitting thread at `THREAD_PRIORITY_HIGHEST` (`0ac7813`; `VICTORY_SUBMIT_CORE=0` turns it off) | four interleaved pairs, all one way: 57.2 / 54.9 / 57.7 / 59.0 ms against 62.0 / 59.4 / 58.8 / 62.7, ~3.5 ms (~6 %) a frame |
 
+## An even 30 on the screen (`VICTORY_NATIVE_FPS_CAP=15`, in the FSR launcher)
+
+With frame generation 2x the window title's counts, every half second of
+two walks (launcher settings, build `0ac7813`): native median 16 fps (12-23),
+shown median 32 (23-46), within 28-32 only 45 % of the time. `pace.rs`
+(`db04035`) holds each present until its turn on a high-resolution timer
+(a late frame goes at once and the rhythm restarts from it). At 15: native
+15 (14-15), shown median 30, 10th percentile 29, lowest 27, within 29-31 96 %
+and within 28-32 99 % of the time; frame-time medians 66.7 / 66.7 ms, p95
+66.8 / 67.0. Presents waited 11-12 ms a frame on average: real frames had
+room to spare. The title's clock (`--fps 30`) is not touched.
+
 ## The submitting thread's priority and core (2026-11-29)
 
 A profile of a walk had the submitting thread on a processor about 65 % of
