@@ -267,6 +267,18 @@ static ON: AtomicBool = AtomicBool::new(false);
 // Since the last frame-rate line: presents with frame generation on, off,
 // and prepare dispatches that failed.
 static PRESENTS_ON: AtomicU64 = AtomicU64::new(0);
+/// Frames the title's upscaler was told to start over (a camera cut), since the start.
+static CUTS: AtomicU64 = AtomicU64::new(0);
+
+/// Whether no frame is generated in front of a frame the title starts over
+/// (`VICTORY_FSR_CUT_OFF=0`: one is, as before). A frame made between the last
+/// shot of one camera and the first of the next blends two scenes: a milky
+/// veil over the picture, black teeth where motion vectors point at the other
+/// shot, the letterbox bars filled with what lay under them.
+fn cut_off() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var_os("VICTORY_FSR_CUT_OFF").is_none_or(|v| v != "0"))
+}
 static PRESENTS_OFF: AtomicU64 = AtomicU64::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
 /// Presents with frame generation on given the colour without the interface.
@@ -603,8 +615,16 @@ pub(crate) fn before_present(
     let frame_id = live.frame_id;
     let debug = debug_flags();
     let mut prepared = false;
+    let mut cut = false;
     if let Some(inputs) = &fresh {
         let camera = inputs.camera;
+        if camera.reset {
+            cut = true;
+            let n = CUTS.fetch_add(1, Relaxed) + 1;
+            if n <= 8 || n.is_power_of_two() {
+                tracing::info!(n, frame_id, skipped = cut_off(), "FSR 3 frame generation: the title started its upscaler over (a camera cut)");
+            }
+        }
         let depth = Resource::texture(&inputs.depth.0, inputs.depth.1);
         let motion = Resource::texture(&inputs.motion.0, inputs.motion.1);
         let mut prepare = PrepareV2 {
@@ -654,7 +674,7 @@ pub(crate) fn before_present(
             once!(warn, code, "FSR 3 frame generation: the prepare dispatch failed");
         }
     }
-    let on = prepared && wanted;
+    let on = prepared && wanted && !(cut && cut_off());
     let mut configure = ConfigureFrameGeneration {
         header: Header::new(CONFIGURE_FRAMEGENERATION),
         swap_chain: swap_chain.as_raw(),
