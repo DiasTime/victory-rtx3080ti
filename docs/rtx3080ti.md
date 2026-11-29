@@ -13,6 +13,7 @@ log's 5-second frame time lines.
 | A page file of 40 GB (32 GB RAM) | commit had 1 GB left before; the layer's pressure mode throttled streaming from the first frames |
 | XMA decoder at `THREAD_PRIORITY_HIGHEST` (`eb5e0e9`) | with every processor busy the decoder came late and sound broke up |
 | FSR 3 frame generation 2x at the title's own 30 | about 13-17 native frames, 25-33 shown |
+| The XMA decoder at `THREAD_PRIORITY_TIME_CRITICAL` (`e223ca0`) | the sound broke up again once the submitting thread ran at the decoder's own priority (highest) |
 | The submitting thread at `THREAD_PRIORITY_HIGHEST` (`0ac7813`; `VICTORY_SUBMIT_CORE=0` turns it off) | four interleaved pairs, all one way: 57.2 / 54.9 / 57.7 / 59.0 ms against 62.0 / 59.4 / 58.8 / 62.7, ~3.5 ms (~6 %) a frame |
 
 ## An even 30 on the screen (`VICTORY_NATIVE_FPS_CAP=15`, in the FSR launcher)
